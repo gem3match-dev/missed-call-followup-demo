@@ -1,75 +1,96 @@
-# Missed-call follow-up, with the guard that actually matters
+# Missed-call follow-up that survives three things going wrong
 
 A small automation for the shape of business that misses calls: a plumber, a dental
-office, a vet clinic. A call is missed, the caller gets a text within a minute, and
-nobody has to watch a screen.
+office, a vet clinic. A call is missed, the caller gets a text, nobody watches a
+screen.
 
-The interesting part is not the text. It is that **running it twice does not text the
-same person twice**, and a customer who calls again two days later still gets a
-reply. Those two requirements pull in opposite directions, and getting one right
-usually breaks the other.
+The interesting part is not the text. It is what happens when the text cannot be sent,
+or when the process runs twice. Those are the two failures that turn a working
+automation into a silent one, and this repo demonstrates handling both:
+
+```
+1. a re-run cannot text the same person twice
+2. a customer who calls again after the window still gets a reply
+3. a failed send is queued, not lost, and a replay repairs it without
+   touching the sends that already succeeded
+```
 
 ## What it does
 
 ```
 input   missed-call events (the shape a phone system webhook returns)
-state   one row per send, in SQLite, keyed by call id
+state   SQLite: one row per successful send, one row per open failure
 rule    one text per number per 24 hours
-action  send, or skip with the reason
-output  a run report showing sent / skipped / ignored and the row count
+action  send, skip with a reason, or queue after N failed attempts
+output  a run report with intended vs actual counts, and a verdict
 ```
 
 ## Proven, not claimed
 
-Running it twice, in order:
+Four runs, in order:
 
 ```
-RUN 1   sent=3  skipped=2  ignored=1   rows in state=3
-RUN 2   sent=0  skipped=5  ignored=1   rows in state=3
+RUN 1   sent=2  skipped=1  ignored=1  queued=1     reconcile: MATCH
+RUN 2   sent=0  skipped=4  ignored=1  queued=0     (same input again)
+REPLAY  provider still broken   -> recovered=0  still queued=1
+REPLAY  provider recovered      -> recovered=1  still queued=0
+
+final state: 3 successful sends, 0 open failures
 ```
 
-Run 1 sends once per number, and sends again to the same number after the 24 hour
-window has passed. Run 2, given the identical input, sends nothing - every event is
-recognised as already handled.
+```
+run 1 sent 2, queued 1, skipped 1, ignored 1                 : PASS
+run 2 re-sent nothing and queued nothing                     : PASS
+replay while provider still broken recovered 0, kept 1       : PASS
+replay after provider recovered moved the item to sent       : PASS
+```
 
-```
-run 1 sent 3 - once per number, and again after the window : PASS
-run 1 skipped the two calls inside the 24h window          : PASS
-run 1 ignored the answered call                            : PASS
-run 2 sent nothing on the same input                       : PASS
-```
+The third assertion matters as much as the second. A retry loop that drops a
+permanently-failing item looks identical to one that fixed it, unless the queue count
+is checked both before and after.
 
 ## Run it
 
 ```
-python missed_call_demo.py
+python missed_call_demo_v2.py
 ```
 
 No dependencies, no credentials, no network. It deletes its own state file at the
-start so the run is reproducible, then prints both passes.
+start so the run is reproducible, then prints all four passes.
+
+## Why the failure queue is the part people skip
+
+The usual build is "on missed call, send SMS". It works until the provider rejects one
+number, and then one of two things happens:
+
+- the item is dropped, and nobody learns a customer was never contacted
+- the whole run aborts, and every later caller in the batch is also missed
+
+Neither is visible on a dashboard, because nothing failed loudly - the workflow simply
+did less than it claimed. A queue plus an explicit replay turns that into a number
+somebody can look at.
 
 ## What this is not
 
-Stated up front, because it is the first thing worth asking:
+- **No SMS provider.** `provider()` raises for one number on purpose; swapping in a
+  real API is one function.
+- **No phone system.** The events are a list in the file, matching a real webhook
+  payload shape.
+- **No deploy, no scheduler.** It runs on a laptop.
+- **No exponential backoff.** Three immediate attempts, then queue. A real build wants
+  a delay between them, and the retry timing is deliberately left obvious rather than
+  hidden in a helper.
 
-- **No SMS provider.** `send()` prints instead of calling Twilio. Swapping in a real
-  provider is one function, but the demo does not pretend to have done it.
-- **No phone system.** The events are a literal list in the file, matching the shape
-  a real webhook would deliver, not a live integration.
-- **No deploy.** It runs on a laptop. Nothing is hosted.
-- **No retry on provider failure.** A real build needs a failed-send queue; the
-  duplicate guard here only covers the case where the process runs twice.
+## Related
 
-## Why the duplicate guard is the whole point
+The same class of failure - a run that reports success while writing wrong or missing
+data - is the subject of a separate one-page spec for ad platform pipelines, where the
+platforms restate past days and an append-only write drifts permanently:
 
-The usual implementation is "on missed call, send SMS". It works in the happy path
-and then does one of two things in production:
+**[Ad attribution: re-pull windows and upsert keys](https://gem3match-dev.github.io/ad-attribution-spec/)**
 
-1. The webhook fires twice, or the workflow is retried, and the customer gets two
-   texts - which reads as spam and gets the number reported.
-2. Someone adds a naive "already texted" flag that never expires, so a customer who
-   calls back a week later is silently ignored, and the business loses the lead
-   without ever knowing.
+Same lesson, different source: a stable key plus an upsert, never a plain insert.
 
-This demo handles both, and the run report shows which branch every event took, so
-"it worked" is a statement about the log rather than about hope.
+---
+
+Written by Chengjiao Long - longjiao1986@vip.qq.com
